@@ -1,0 +1,88 @@
+/* ---------- Card ---------- */
+.card {
+  font-family: arial;
+  font-size: 20px;
+  text-align: center;
+  color: black;
+  background-color: white;
+}
+
+/* ---------- Cloze colours: change them here ---------- */
+:root {
+  --cloze-color: blue; /* the cloze being asked */
+}
+.nightMode,
+.night_mode {
+  --cloze-color: lightblue;
+}
+
+.cloze {
+  font-weight: bold;
+  color: var(--cloze-color);
+}
+.cloze,
+.cloze * {
+  visibility: visible !important;
+  opacity: 1 !important;
+  filter: none !important;
+}
+.cloze img {
+  display: inline !important;
+  max-width: 100% !important;
+}
+.mmcz-tap .cloze[data-peek],
+.mmcz-tap .cloze-peek {
+  cursor: pointer;
+}
+.cloze-peek {
+  font-style: italic; /* an answer you tapped to peek at */
+}
+
+/* ---------- Diagrams ----------
+   Each diagram is drawn in a shadow root, which the card's add-ons (and this Styling) don't reach:
+   the styles inside it are in the Front template (DIAGRAM_CSS) and use --cloze-color from above. */
+.mermaid-block {
+  margin: 0.75em auto;
+  max-width: 100%;
+}
+.mmcz-loading {
+  min-height: 3em;
+  padding: 1em;
+  font-size: 12px;
+  opacity: 0.45;
+}
+
+.mmcz-error {
+  text-align: left;
+  font-size: 13px;
+  background: #fee2e2;
+  color: #7f1d1d;
+  padding: 10px 12px;
+  border-radius: 6px;
+}
+.mmcz-error pre {
+  margin: 0;
+  white-space: pre-wrap;
+  font-size: 12px;
+}
+.mmcz-error summary {
+  margin-top: 8px;
+  cursor: pointer;
+}
+.nightMode .mmcz-error,
+.night_mode .mmcz-error {
+  background: #3b1c1c;
+  color: #fecaca;
+}
+
+/* ---------- Other content ---------- */
+.content-scroll {
+  overflow-x: auto;
+  max-width: 100%;
+}
+
+#back-extra {
+  margin-top: 1em;
+  padding-top: 0.75em;
+  border-top: 1px solid rgba(128, 128, 128, 0.35);
+}

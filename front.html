@@ -1,0 +1,816 @@
+<template id="cloze-original">{{Text}}</template>
+<template id="cloze-anki-rendered">{{cloze:Text}}</template>
+<div id="cloze-js-rendered"></div>
+
+<script>
+/* Mermaid Cloze 2 - cloze deletions that also work inside Mermaid diagrams.
+   The settings below are the only part you should need to change. */
+(function () {
+  'use strict';
+
+  const CONFIG = {
+    // Clozes numbered higher than the card you're on:
+    //   'hide' - build-up / progressive reveal: left out of the text, [...] in diagrams
+    //   'show' - normal Anki behaviour: shown in full
+    laterClozes: 'hide',
+
+    // Tap a [...] to peek at just that answer; tap it again to hide it.
+    tapToPeek: true,
+
+    // Diagram themes: 'default', 'neutral', 'forest', 'dark' or 'base'.
+    lightTheme: 'default',
+    darkTheme: 'dark',
+
+    // Mermaid is loaded from the first of these that works. To draw diagrams
+    // offline, put mermaid.min.js in your collection.media folder and name it
+    // _mermaid.min.js (see the README).
+    mermaidUrls: [
+      '_mermaid.min.js',
+      'https://cdn.jsdelivr.net/npm/mermaid@11.17.2/dist/mermaid.min.js',
+      'https://unpkg.com/mermaid@11.17.2/dist/mermaid.min.js',
+    ],
+
+    // Extra options for mermaid.initialize(), e.g. { flowchart: { curve: 'basis' } }
+    mermaidOptions: {},
+  };
+
+  /* ---------- state kept between cards ---------- */
+
+  // Anki desktop keeps one page for a whole review session and runs this script
+  // again for every card, so the Mermaid loader, the diagram cache and the
+  // watcher for the current card live on window.
+  const G = window.__mermaidCloze ||
+    (window.__mermaidCloze = { run: 0, cache: new Map(), loading: null, observer: null });
+  const run = ++G.run;
+  if (G.observer) G.observer.disconnect();
+
+  const $ = (id) => document.getElementById(id);
+  const out = $('cloze-js-rendered');
+  const raw = $('cloze-original');
+  if (!out || !raw) return;
+  // The field is read from <template> copies: add-ons that rewrite card text (AMBOSS term links) don't
+  // reach inside them, so the diagram code arrives untouched.
+  const backSide = $('cloze-is-back'); // only the back template has it
+  const isBack = !!backSide;
+  const ankiRendered = backSide || $('cloze-anki-rendered');
+  const contentOf = (el) => el.content || el;
+
+  /* ---------- cloze parsing ---------- */
+
+  // Same rules as Anki: c1::..., c1,2::... (one cloze on several cards), nested
+  // clozes, and a hint after the first :: in a cloze's own text. A stray pair of
+  // closing braces is plain text. (No double braces in this script: Anki would
+  // read them as a field.)
+  const TOKEN = /\{\{c(\d+(?:,\d+)*)::|\}\}/g;
+
+  function parse(src) {
+    const root = { kids: [] };
+    const open = [root];
+    let last = 0;
+    let m;
+    TOKEN.lastIndex = 0;
+    while ((m = TOKEN.exec(src))) {
+      addText(open[open.length - 1], src.slice(last, m.index));
+      last = TOKEN.lastIndex;
+      if (m[1]) {
+        const c = { ords: m[1].split(',').map(Number), kids: [], hint: null };
+        open[open.length - 1].kids.push(c);
+        open.push(c);
+      } else if (open.length > 1) {
+        open.pop();
+      } else {
+        addText(root, m[0]);
+      }
+    }
+    addText(open[open.length - 1], src.slice(last));
+    return root.kids;
+  }
+
+  function addText(node, text) {
+    if (node.ords) {
+      const i = text.indexOf('::');
+      if (i >= 0) {
+        node.hint = text.slice(i + 2);
+        text = text.slice(0, i);
+      }
+    }
+    if (text) node.kids.push(text);
+  }
+
+  const textOf = (nodes) => nodes.map((n) => (typeof n === 'string' ? n : textOf(n.kids))).join('');
+
+  // A cloze containing just ask-all (c5::ask-all) adds a card that asks every cloze at once.
+  function isAskAll(c) {
+    if (c.askAll === undefined) {
+      c.askAll = textOf(c.kids).replace(/<[^>]*>|&nbsp;/g, ' ').trim().toLowerCase() === 'ask-all';
+    }
+    return c.askAll;
+  }
+
+  function forEachCloze(nodes, fn) {
+    nodes.forEach((n) => {
+      if (typeof n === 'string') return;
+      fn(n);
+      forEachCloze(n.kids, fn);
+    });
+  }
+
+  /* ---------- which card is this? ---------- */
+
+  const ordinals = (s) => String(s).split(',').map(Number).filter((n) => n > 0);
+
+  // The "card3" class Anki puts on the page. Anki desktop only sets it after the
+  // card's scripts have run, so at first it can still be the previous card's.
+  function classOrdinal() {
+    for (const el of [document.body, $('qa_box'), $('qa'), document.documentElement]) {
+      const m = el && /(?:^|\s)card(\d+)(?:\s|$)/.exec(el.className);
+      if (m) return +m[1];
+    }
+    return 0;
+  }
+
+  // Anki 2.1.56+ marks the cloze(s) being asked with data-ordinal, which is exact.
+  function cardOrdinal() {
+    let common = null;
+    if (ankiRendered) {
+      contentOf(ankiRendered).querySelectorAll('.cloze[data-ordinal]').forEach((el) => {
+        const o = ordinals(el.getAttribute('data-ordinal'));
+        common = common ? common.filter((n) => o.indexOf(n) >= 0) : o;
+      });
+    }
+    const guess = classOrdinal();
+    if (common && common.length === 1) return { n: common[0], sure: true };
+    if (common && common.length) return { n: common.indexOf(guess) >= 0 ? guess : common[0], sure: false };
+    return { n: guess, sure: false };
+  }
+
+  let card = { n: 0, sure: false, all: true };
+
+  // hidden   - the cloze being asked, front side  -> [...]
+  // revealed - the cloze being asked, back side   -> answer, highlighted
+  // shown    - any other cloze                    -> answer
+  // later    - numbered after this card ('hide')  -> left out, or [...] in diagrams
+  // marker   - an ask-all marker                  -> left out
+  function stateOf(c) {
+    if (isAskAll(c)) return 'marker';
+    if (card.all || c.ords.indexOf(card.n) >= 0) return isBack ? 'revealed' : 'hidden';
+    if (CONFIG.laterClozes === 'hide' && Math.min.apply(null, c.ords) > card.n) return 'later';
+    return 'shown';
+  }
+
+  const placeholder = (hint) => '[' + (hint == null ? '...' : hint) + ']';
+
+  /* ---------- text ---------- */
+
+  // Separators that go with a cloze that's left out, so lists don't end up as "A, , ".
+  // (<mmcz-gone> marks where a cloze was left out; tidy() removes it.)
+  const GONE = '<mmcz-gone></mmcz-gone>';
+  const LEAD_SEP = /^(?:\s|&nbsp;|[,.;])+/i;
+  const TRAIL_SEP = /(?:\s|&nbsp;|[,;])+((?:<mmcz-gone><\/mmcz-gone>)*)$/i;
+  const LINE_BREAK = /^<br\s*\/?>/i;
+  const LINE_END = /^(?:<br\s*\/?>|<\/(?:li|p|div|td|th|h[1-6])>|$)/i;
+  const LINE_START =
+    /(?:^|<br\s*\/?>|<\/?(?:div|p|li|ul|ol|h[1-6]|tr|td|th|blockquote)\b[^>]*>)\s*(?:<mmcz-gone><\/mmcz-gone>)*$/i;
+
+  let peeks = []; // answers of the [...] on the front, for tap-to-peek
+
+  function renderText(nodes, inAnswer) {
+    let html = '';
+    let gone = false; // the previous node was a cloze that's left out
+    for (const n of nodes) {
+      if (typeof n === 'string') {
+        let t = n;
+        if (gone) {
+          t = t.replace(LEAD_SEP, '');
+          if (LINE_END.test(t)) {
+            if (LINE_START.test(html)) t = t.replace(LINE_BREAK, ''); // the whole line is gone
+            else html = html.replace(TRAIL_SEP, '$1');
+          }
+          gone = false;
+        }
+        html += t;
+        continue;
+      }
+      let st = stateOf(n);
+      if (st === 'later' && inAnswer) st = 'shown'; // part of the answer being revealed
+      gone = false;
+      const ord = ' data-ordinal="' + n.ords.join(',') + '"';
+      if (st === 'marker' || st === 'later') {
+        html += GONE;
+        gone = true;
+      } else if (st === 'hidden') {
+        const ph = placeholder(n.hint);
+        const k = peeks.push({ ph: ph, html: colorize(renderText(n.kids, true)) }) - 1;
+        html += '<span class="cloze"' + ord + ' data-peek="' + k + '">' + ph + '</span>';
+      } else {
+        const inner = renderText(n.kids, inAnswer || st === 'revealed');
+        html += '<span class="' + (st === 'revealed' ? 'cloze' : 'cloze-inactive') + '"' + ord + '>' + inner + '</span>';
+      }
+    }
+    if (gone) html = html.replace(TRAIL_SEP, '$1');
+    return html;
+  }
+
+  // ~={red}text=~ colours text
+  const COLOR = /~=\{([^}]+)\}([\s\S]*?)=~/g;
+  const colorize = (html) =>
+    html.replace(COLOR, (_, c, t) => '<span style="color:' + c.replace(/[^#\w\s(),.%-]/g, '') + '">' + t + '</span>');
+
+  const isBlank = (el) =>
+    !el.textContent.replace(/[\s\u200b]/g, '') &&
+    !el.querySelector('img, svg, video, audio, iframe, object, embed, canvas, input, mmcz-block, .mermaid-block');
+
+  function tidy(root) {
+    // drop list items and paragraphs that only held clozes that are left out
+    root.querySelectorAll('mmcz-gone').forEach((g) => {
+      let box = g.closest('li, p, div');
+      g.remove();
+      while (box && box !== root && root.contains(box) && isBlank(box)) {
+        const up = box.parentElement;
+        box.remove();
+        box = up && /^(UL|OL)$/.test(up.nodeName) ? up : null;
+      }
+    });
+    // wide tables scroll sideways instead of squashing the card
+    root.querySelectorAll('table').forEach((t) => {
+      if (t.parentElement.classList.contains('content-scroll')) return;
+      const wrap = document.createElement('div');
+      wrap.className = 'content-scroll';
+      t.parentNode.insertBefore(wrap, t);
+      wrap.appendChild(t);
+    });
+  }
+
+  /* ---------- diagrams: finding and preparing them ---------- */
+
+  // ```mermaid ... ```, [mermaid]...[/mermaid], <pre class="mermaid"> and
+  // <pre><code class="language-mermaid"> (from markdown add-ons)
+  const DIAGRAM = [
+    /<pre\b[^>]*>\s*<code\b[^>]*\bclass="[^"]*\bmermaid\b[^"]*"[^>]*>([\s\S]*?)<\/code>\s*<\/pre>/gi,
+    /<code\b[^>]*\bclass="[^"]*\bmermaid\b[^"]*"[^>]*>([\s\S]*?)<\/code>/gi,
+    /<pre\b[^>]*\bclass="[^"]*\bmermaid\b[^"]*"[^>]*>([\s\S]*?)<\/pre>/gi,
+    /\[mermaid\]([\s\S]*?)\[\/mermaid\]/gi,
+    /```\s*mermaid\b([\s\S]*?)```/gi,
+  ];
+
+  function extractDiagrams(html, codes) {
+    return DIAGRAM.reduce(
+      (h, re) => h.replace(re, (_, code) => '<mmcz-block data-i="' + (codes.push(code) - 1) + '"></mmcz-block>'),
+      html
+    );
+  }
+
+  // Field HTML -> Mermaid source: line breaks, no tags, entities decoded (--&gt; is -->)
+  const decoder = document.createElement('textarea');
+  function toSource(html) {
+    decoder.innerHTML = html
+      .replace(/<br\s*\/?>/gi, '\n')
+      .replace(/<\/?(?:div|p|li|tr|h[1-6])\b[^>]*>/gi, '\n')
+      .replace(/<[^>]*>/g, '');
+    return decoder.value
+      .replace(/\u00a0/g, ' ')
+      .replace(/[\u200b\ufeff\u2060-\u2064]/g, '')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim();
+  }
+
+  // Each cloze goes to Mermaid as its answer wrapped in invisible characters
+  // (start + id in binary + answer + stop). They survive the parsers, so the
+  // drawn SVG has every cloze in the right place at the answer's size. The
+  // front and back are drawn from the same source and have identical layouts.
+  const START = '\u2063';
+  const ID_END = '\u2060';
+  const STOP = '\u2064';
+  const MARK = /\u2063([\u2061\u2062]+)\u2060|\u2064/g;
+  const ANY_MARK = /[\u2060-\u2064]/;
+  const markOf = (k) => START + k.toString(2).replace(/0/g, '\u2061').replace(/1/g, '\u2062') + ID_END;
+  const idOf = (bits) => parseInt(bits.replace(/\u2061/g, '0').replace(/\u2062/g, '1'), 2);
+  const ids = (s) => (s ? s.split(' ').map(Number) : []);
+
+  function prepare(code, stateFn) {
+    const tree = parse(toSource(code));
+    const clozes = [{ st: 'pad' }]; // id 0 is padding
+    return { src: marked(tree, clozes, stateFn, false), plain: plain(tree, stateFn, false), clozes: clozes };
+  }
+
+  function marked(nodes, clozes, stateFn, masked) {
+    let s = '';
+    for (const n of nodes) {
+      if (typeof n === 'string') {
+        s += n;
+        continue;
+      }
+      const st = stateFn(n);
+      const k = clozes.push({ st: st, hint: n.hint }) - 1;
+      const maskable = st === 'hidden' || st === 'revealed' || st === 'later';
+      const inner = marked(n.kids, clozes, stateFn, masked || maskable);
+      const pad = maskable && !masked ? padding(inner, placeholder(n.hint)) : '';
+      s += markOf(k) + inner + (pad ? markOf(0) + pad + STOP : '') + STOP;
+    }
+    return s;
+  }
+
+  // Source with the clozes filled in (___ for a hidden one: some labels only take
+  // word characters), for diagrams whose parser won't take the invisible characters,
+  // e.g. ER and quadrant charts in Mermaid 10.
+  function plain(nodes, stateFn, inAnswer) {
+    let s = '';
+    for (const n of nodes) {
+      if (typeof n === 'string') {
+        s += n;
+        continue;
+      }
+      let st = stateFn(n);
+      if (st === 'later' && inAnswer) st = 'shown';
+      if (st === 'hidden' || st === 'later') s += '___';
+      else if (st !== 'marker') s += plain(n.kids, stateFn, inAnswer || st === 'revealed');
+    }
+    return s;
+  }
+
+  // Short answers get non-breaking spaces after them, so their box is wide enough
+  // for the [...] shown on the front. The padding is removed once it's drawn.
+  let measurer = null;
+  function padding(inner, ph) {
+    if (/<br|\n/i.test(inner)) return '';
+    try {
+      measurer = measurer || document.createElement('canvas').getContext('2d');
+      measurer.font = '16px "trebuchet ms", verdana, arial, sans-serif';
+      const need = measurer.measureText(ph).width;
+      const have = measurer.measureText(inner.replace(/[\u2060-\u2064]/g, '').replace(/<[^>]*>/g, '')).width;
+      const n = Math.ceil((need - have) / measurer.measureText('\u00a0').width);
+      return n > 0 ? '\u00a0'.repeat(Math.min(n, 40)) : '';
+    } catch (e) {
+      return '';
+    }
+  }
+
+  /* ---------- diagrams: drawing ---------- */
+
+  // Mermaid runs in a hidden frame of its own, so page scripts never touch the scratch copy it measures
+  // labels in. (Anki desktop keeps the frame for the whole session.) If the frame can't load Mermaid,
+  // it runs in the page instead.
+  function loadMermaid() {
+    if (G.loading && G.frame && G.frame.isConnected) return G.loading;
+    const f = document.createElement('iframe');
+    f.setAttribute('aria-hidden', 'true');
+    f.tabIndex = -1;
+    f.style.cssText = 'position:fixed;left:-10000px;top:0;width:1200px;height:800px;border:0;opacity:0;pointer-events:none';
+    document.body.appendChild(f);
+    f.contentDocument.open();
+    f.contentDocument.write('<!doctype html><html><head><meta charset="utf-8"></head><body></body></html>');
+    f.contentDocument.close();
+    G.frame = f;
+    G.loading = loadInto(f.contentWindow).catch(() => {
+      f.remove();
+      return loadInto(window);
+    });
+    G.loading.catch(() => {
+      G.loading = null; // try again on the next card
+    });
+    return G.loading;
+  }
+
+  function loadInto(win) {
+    if (win.mermaid && win.mermaid.render) return Promise.resolve(win.mermaid);
+    return CONFIG.mermaidUrls
+      .reduce((p, url) => p.catch(() => loadScript(win, url)), Promise.reject(new Error('no URL')))
+      .then(() => win.mermaid);
+  }
+
+  function loadScript(win, url) {
+    return new Promise((resolve, reject) => {
+      const s = win.document.createElement('script');
+      const done = (ok) => {
+        clearTimeout(timer);
+        s.onload = s.onerror = null;
+        if (ok && win.mermaid && win.mermaid.render) return resolve();
+        s.remove();
+        reject(new Error('Could not load ' + url));
+      };
+      const timer = setTimeout(() => done(false), 15000);
+      s.onload = () => done(true);
+      s.onerror = () => done(false);
+      s.src = new URL(url, document.baseURI).href;
+      win.document.head.appendChild(s);
+    });
+  }
+
+  async function renderSvg(mm, src, theme) {
+    const opts = Object.assign({ securityLevel: 'loose' }, CONFIG.mermaidOptions, {
+      startOnLoad: false,
+      theme: theme,
+      suppressErrorRendering: true,
+    });
+    if (opts.securityLevel === 'sandbox') opts.securityLevel = 'strict'; // an iframe would hide the clozes from us
+    mm.initialize(opts);
+    const id = 'mmcz' + Math.random().toString(36).slice(2, 10);
+    try {
+      const r = await mm.render(id, src);
+      return { svg: typeof r === 'string' ? r : r.svg, bind: r && r.bindFunctions, id: id };
+    } finally {
+      // Mermaid can leave its scratch elements behind after an error
+      const doc = G.frame && G.frame.isConnected ? G.frame.contentDocument : document;
+      ['d' + id, 'i' + id, id].forEach((x) => {
+        const el = doc.getElementById(x);
+        if (el) el.remove();
+      });
+    }
+  }
+
+  const alive = (el) => run === G.run && el.isConnected;
+
+  async function draw(box, d) {
+    const theme = isNight() ? CONFIG.darkTheme : CONFIG.lightTheme;
+    const key = theme + '|' + JSON.stringify(CONFIG.mermaidOptions) + '|' + d.src;
+    let res = G.cache.get(key);
+    if (res) {
+      G.cache.delete(key); // keep it as most recently used
+    } else {
+      box.innerHTML = '<div class="mmcz-loading">Loading diagram\u2026</div>';
+      let mm;
+      try {
+        mm = await loadMermaid();
+      } catch (e) {
+        if (alive(box)) showError(box, null, d.plain);
+        return;
+      }
+      if (!alive(box)) return;
+      try {
+        res = await renderSvg(mm, d.src, theme);
+      } catch (e) {
+        try {
+          res = await renderSvg(mm, d.plain, theme);
+          res.plain = true;
+        } catch (e2) {
+          if (alive(box)) showError(box, e2, d.plain);
+          return;
+        }
+      }
+      if (!alive(box)) return;
+    }
+    if (!res.plain) {
+      G.cache.set(key, res);
+      if (G.cache.size > 30) G.cache.delete(G.cache.keys().next().value);
+    }
+    try {
+      mount(box, res, d);
+    } catch (e) {
+      showError(box, e, d.plain);
+    }
+  }
+
+  // The drawing goes into a shadow root: page scripts can't rewrite its labels after Mermaid sized them
+  // (AMBOSS term links did, cutting words off), and ids don't clash when a diagram appears twice.
+  function mount(box, res, d) {
+    box.innerHTML = '';
+    const root = box.attachShadow ? box.attachShadow({ mode: 'open' }) : box;
+    root.innerHTML = '<style>' + DIAGRAM_CSS + '</style><div class="mmcz-scroll">' + res.svg + '</div>';
+    box.classList.toggle('mmcz-tap', !!CONFIG.tapToPeek);
+    const el = root.querySelector('svg');
+    if (!el) return;
+    if (res.bind) {
+      try {
+        res.bind(root);
+      } catch (e) {
+        /* click handlers are optional */
+      }
+    }
+    if (!res.plain) {
+      box.mmcz = d;
+      wrapMarks(el);
+      paint(box);
+    }
+    addZoom(box, el);
+  }
+
+  // Styles inside each diagram's shadow root. The card's Styling stops at its edge, but its colour
+  // variables (--cloze-color) come through.
+  const DIAGRAM_CSS = [
+    'svg { display: block; margin: 0 auto; height: auto; overflow: visible; }',
+    'foreignObject { overflow: visible; }',
+    // Mermaid measured the labels in normal weight, and real bold is wider: a long answer would need an
+    // extra line and spill out of its box. A stroke round the letters looks bold and takes no extra room.
+    '.cloze { color: var(--cloze-color) !important; fill: var(--cloze-color) !important;' +
+      ' -webkit-text-stroke: 0.035em var(--cloze-color); }',
+    'tspan.cloze { stroke: var(--cloze-color); stroke-width: 0.035em; }',
+    '.cloze-peek { font-style: italic; }',
+    // [...] for clozes on later cards: the diagram's own text colour, faded. (Not opacity: on iPhone and
+    // iPad that misplaces text inside diagram labels.)
+    'span.cloze-later { color: color-mix(in srgb, currentColor 50%, transparent) !important; }',
+    'tspan.cloze-later { fill-opacity: 0.5 !important; }',
+    '.mmcz-ph { white-space: nowrap; }',
+    // labels with a cloze fill the space of their answer, so [...] sits in the middle
+    '.mmcz-label { display: flex !important; flex-direction: column; align-items: center; justify-content: center;' +
+      ' width: 100% !important; height: 100% !important; max-width: none !important; }',
+    ':host(.mmcz-tap) .mmcz-ph, :host(.mmcz-tap) .cloze-peek { cursor: pointer; }',
+    // the Full size button under diagrams that had to be shrunk to fit the screen
+    ':host(.mmcz-full) .mmcz-scroll { overflow-x: auto; }',
+    ':host(.mmcz-full) svg { margin: 0; }',
+    '.mmcz-zoom { display: block; margin: 4px 0 0 auto; padding: 2px 8px; font: 12px/1.4 arial, sans-serif; color: inherit;' +
+      ' background: transparent; border: 1px solid rgba(128, 128, 128, 0.45); border-radius: 6px; opacity: 0.75; cursor: pointer; }',
+    '.mmcz-zoom:hover { opacity: 1; }',
+    'svg .error-icon, svg .error-text { display: none !important; }',
+  ].join('\n');
+
+  const SVG_NS = 'http://www.w3.org/2000/svg';
+
+  // Turns the invisible markers in the drawn SVG into elements:
+  //   .mmcz-seg  a piece of an answer (data-k = ids of the clozes it's inside)
+  //   .mmcz-ph   where the [...] goes   (data-k = its cloze, data-up = outer clozes)
+  function wrapMarks(svg) {
+    const walk = document.createTreeWalker(svg, NodeFilter.SHOW_TEXT);
+    const found = [];
+    while (walk.nextNode()) if (ANY_MARK.test(walk.currentNode.nodeValue)) found.push(walk.currentNode);
+    let stack = [];
+    let label = null;
+    for (const t of found) {
+      const host = t.parentNode;
+      // a cloze never spans two HTML labels, so a stray marker can't spill into the next one
+      const fo = host.closest('foreignObject');
+      if (fo !== label) {
+        label = fo;
+        stack = [];
+      }
+      const tag = host.namespaceURI !== SVG_NS ? 'span' : /^(text|tspan|textPath)$/.test(host.localName) ? 'tspan' : '';
+      if (!tag) {
+        t.nodeValue = maskString(t.nodeValue); // <title> and the like
+        continue;
+      }
+      const frag = document.createDocumentFragment();
+      const text = t.nodeValue;
+      const emit = (s) => {
+        if (!s) return;
+        frag.appendChild(stack.length ? piece(tag, 'mmcz-seg', stack.join(' '), s) : document.createTextNode(s));
+      };
+      let last = 0;
+      let m;
+      MARK.lastIndex = 0;
+      while ((m = MARK.exec(text))) {
+        emit(text.slice(last, m.index));
+        last = MARK.lastIndex;
+        if (m[1] === undefined) {
+          stack.pop();
+        } else {
+          const k = idOf(m[1]);
+          if (k) frag.appendChild(piece(tag, 'mmcz-ph', String(k), '', stack.join(' ')));
+          stack.push(k);
+        }
+      }
+      emit(text.slice(last));
+      host.replaceChild(frag, t);
+      // HTML labels shrink to their text: let them fill the answer's space so [...] is centred
+      if (fo && fo.firstElementChild) fo.firstElementChild.classList.add('mmcz-label');
+    }
+    svg.querySelectorAll('*').forEach((el) => {
+      for (const a of Array.from(el.attributes)) {
+        if (a.name !== 'id' && ANY_MARK.test(a.value)) a.value = maskString(a.value);
+      }
+    });
+  }
+
+  function piece(tag, cls, k, text, up) {
+    const el = tag === 'tspan' ? document.createElementNS(SVG_NS, 'tspan') : document.createElement('span');
+    el.setAttribute('class', cls);
+    el.setAttribute('data-k', k);
+    if (up !== undefined) el.setAttribute('data-up', up);
+    el.textContent = text;
+    return el;
+  }
+
+  // Text outside labels (tooltips): every cloze becomes [...].
+  function maskString(s) {
+    let res = '';
+    let depth = 0;
+    let last = 0;
+    let m;
+    MARK.lastIndex = 0;
+    while ((m = MARK.exec(s))) {
+      if (!depth) res += s.slice(last, m.index);
+      last = MARK.lastIndex;
+      if (m[1] === undefined) depth = Math.max(0, depth - 1);
+      else if (!depth++) res += '[...]';
+    }
+    return depth ? res : res + s.slice(last);
+  }
+
+  // Shows or hides every answer piece and [...] for the clozes' current states.
+  function paint(box) {
+    const root = box.shadowRoot || box;
+    const list = box.mmcz.clozes;
+    const st = (k) => (list[k] || list[0]).st;
+    // null if hidden, else whether it's part of an answer being revealed
+    const look = (chain) => {
+      let inAnswer = false;
+      let peek = false;
+      for (const k of chain) {
+        let s = st(k);
+        if (s === 'later' && inAnswer) s = 'shown';
+        if (s === 'hidden' || s === 'later' || s === 'pad' || s === 'marker') return null;
+        if (s === 'revealed' || s === 'peek') inAnswer = true;
+        if (s === 'peek') peek = true;
+      }
+      return { inAnswer: inAnswer, peek: peek };
+    };
+    root.querySelectorAll('.mmcz-ph').forEach((ph) => {
+      const k = +ph.getAttribute('data-k');
+      const up = look(ids(ph.getAttribute('data-up')));
+      let s = st(k);
+      if (up && up.inAnswer && s === 'later') s = 'shown';
+      const show = !!up && (s === 'hidden' || s === 'later');
+      ph.textContent = show ? placeholder(list[k].hint) : '';
+      ph.style.display = show ? '' : 'none';
+      ph.setAttribute('class', 'mmcz-ph' + (show ? (s === 'hidden' ? ' cloze' : ' cloze-later') : ''));
+    });
+    root.querySelectorAll('.mmcz-seg').forEach((seg) => {
+      const v = look(ids(seg.getAttribute('data-k')));
+      seg.style.display = v ? '' : 'none';
+      const cls = !v ? '' : v.inAnswer ? ' cloze' + (v.peek ? ' cloze-peek' : '') : ' cloze-inactive';
+      seg.setAttribute('class', 'mmcz-seg' + cls);
+    });
+  }
+
+  // A button under a diagram that had to be shrunk to fit, to see it full size (and scroll it).
+  function addZoom(box, svg) {
+    const vb = svg.viewBox && svg.viewBox.baseVal;
+    if (!vb || !vb.width || !window.requestAnimationFrame) return;
+    requestAnimationFrame(() => {
+      if (!box.isConnected || svg.getBoundingClientRect().width > vb.width * 0.9) return;
+      const fit = svg.style.maxWidth;
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'mmcz-zoom';
+      btn.textContent = '\u2922 Full size';
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const full = box.classList.toggle('mmcz-full');
+        svg.style.maxWidth = full ? 'none' : fit;
+        svg.style.width = full ? vb.width + 'px' : '';
+        btn.textContent = full ? '\u2921 Fit to screen' : '\u2922 Full size';
+      });
+      (box.shadowRoot || box).appendChild(btn);
+    });
+  }
+
+  function showError(box, err, code) {
+    if (box.shadowRoot) {
+      // drawn, then failed: start again with a plain box
+      const fresh = document.createElement('div');
+      fresh.className = 'mermaid-block';
+      box.replaceWith(fresh);
+      box = fresh;
+    }
+    const msg = err
+      ? 'Diagram error: ' + String((err && err.message) || err).trim()
+      : 'Mermaid couldn\u2019t be loaded, so this diagram can\u2019t be drawn. Are you offline? ' +
+        'Put _mermaid.min.js in your collection.media folder to draw diagrams offline.';
+    box.innerHTML =
+      '<div class="mmcz-error"><pre class="mmcz-error-msg"></pre>' +
+      '<details open><summary>Diagram code</summary><pre class="mmcz-code"></pre></details></div>';
+    box.querySelector('.mmcz-error-msg').textContent = msg;
+    box.querySelector('.mmcz-code').textContent = code
+      .split('\n')
+      .map((line, i) => String(i + 1).padStart(3) + '  ' + line)
+      .join('\n');
+  }
+
+  function mountDiagrams(root, codes, stateFn) {
+    const jobs = [];
+    root.querySelectorAll('mmcz-block').forEach((slot) => {
+      const code = codes[+slot.getAttribute('data-i')];
+      if (code === undefined) return;
+      const box = document.createElement('div');
+      box.className = 'mermaid-block';
+      slot.replaceWith(box);
+      jobs.push(draw(box, prepare(code, stateFn)));
+    });
+    return Promise.all(jobs);
+  }
+
+  /* ---------- tap to peek ---------- */
+
+  function onTap(e) {
+    const target = e.composedPath ? e.composedPath()[0] : e.target;
+    if (!CONFIG.tapToPeek || !target.closest) return;
+    const el = target.closest('[data-peek], .mmcz-ph, .mmcz-seg.cloze-peek');
+    const host = el && el.getRootNode().host;
+    if (!el || !out.contains(host || el)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (el.hasAttribute('data-peek')) {
+      const p = peeks[+el.getAttribute('data-peek')];
+      const open = !el.classList.contains('cloze-peek');
+      el.classList.toggle('cloze-peek', open);
+      el.innerHTML = open ? p.html : p.ph;
+      if (open) mountDiagrams(el, codes, stateOf);
+      return;
+    }
+    const box = host || el.closest('.mermaid-block');
+    const d = box && box.mmcz;
+    if (!d) return;
+    if (el.classList.contains('mmcz-ph')) {
+      const c = d.clozes[+el.getAttribute('data-k')];
+      c.was = c.st;
+      c.st = 'peek';
+    } else {
+      for (const k of ids(el.getAttribute('data-k'))) {
+        if (d.clozes[k].st === 'peek') {
+          d.clozes[k].st = d.clozes[k].was;
+          break;
+        }
+      }
+    }
+    paint(box);
+  }
+
+  /* ---------- putting it together ---------- */
+
+  const isNight = () =>
+    /(?:^|\s)(?:nightMode|night_mode|night-mode)(?:\s|$)/.test(
+      document.documentElement.className + ' ' + document.body.className
+    );
+
+  let codes = []; // diagram code from the Text field
+
+  function renderField() {
+    const html = raw.innerHTML.replace(/&#123;|&lbrace;/g, '{').replace(/&#125;|&rbrace;/g, '}');
+    const o = cardOrdinal();
+    const askAll = [];
+    forEachCloze(parse(html), (c) => {
+      if (isAskAll(c)) askAll.push.apply(askAll, c.ords);
+    });
+    card = { n: o.n, sure: o.sure, all: !o.n || askAll.indexOf(o.n) >= 0 };
+    codes = [];
+    peeks = [];
+    out.innerHTML = colorize(renderText(parse(extractDiagrams(html, codes)), false));
+    tidy(out);
+    return mountDiagrams(out, codes, stateOf);
+  }
+
+  // Diagrams in Back Extra are drawn too (no clozes there).
+  let extraHtml = null;
+  const extraCodes = [];
+  function renderExtra() {
+    const el = $('back-extra');
+    if (!el) return Promise.resolve();
+    if (extraHtml === null) extraHtml = extractDiagrams(($('back-extra-src') || el).innerHTML, extraCodes);
+    if (!extraCodes.length) return Promise.resolve();
+    el.innerHTML = extraHtml;
+    return mountDiagrams(el, extraCodes, () => 'shown');
+  }
+
+  let ready = Promise.resolve();
+  let extraReady = Promise.resolve();
+  function renderAll() {
+    try {
+      ready = renderField().catch(() => {});
+    } catch (err) {
+      console.error('Mermaid Cloze:', err);
+      out.innerHTML = (ankiRendered || raw).innerHTML; // Anki's own rendering
+    }
+    if (isBack && document.readyState !== 'loading') extraReady = renderExtra().catch(() => {});
+  }
+
+  out.classList.toggle('mmcz-tap', !!CONFIG.tapToPeek);
+  out.addEventListener('click', onTap);
+  renderAll();
+  if (isBack && document.readyState === 'loading') {
+    // AnkiDroid & co. run this before Back Extra (further down the page) exists
+    document.addEventListener('DOMContentLoaded', () => {
+      if (run === G.run) extraReady = renderExtra().catch(() => {});
+    });
+  }
+
+  // Redraw when night mode is switched, or when Anki sets the card number after
+  // this script ran (old Anki versions without data-ordinal).
+  let night = isNight();
+  function recheck() {
+    const c = classOrdinal();
+    if ((!card.sure && c && c !== card.n) || isNight() !== night) {
+      night = isNight();
+      renderAll();
+    }
+  }
+  const observer = new MutationObserver(() => {
+    if (run !== G.run || !out.isConnected) return observer.disconnect();
+    recheck();
+  });
+  [document.documentElement, document.body].forEach((el) =>
+    observer.observe(el, { attributes: true, attributeFilter: ['class'] })
+  );
+  G.observer = observer;
+
+  // Anki desktop sets the card's classes just before running these hooks, and
+  // keeps the card hidden until they finish: wait for the diagrams (at most
+  // 1.5 s) so they don't pop in after the card appears.
+  if (Array.isArray(window.onUpdateHook)) {
+    window.onUpdateHook.push(() => {
+      if (run !== G.run) return;
+      recheck();
+      return Promise.race([Promise.all([ready, extraReady]), new Promise((r) => setTimeout(r, 1500))]);
+    });
+  }
+})();
+</script>
+
+<!-- AMBOSS add-on: keep your own <script type="module" ... id="amboss-snippet"></script> line here. -->
