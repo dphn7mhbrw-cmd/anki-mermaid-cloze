@@ -127,6 +127,8 @@ Add-ons that rewrite the text on cards, such as AMBOSS's term links, can't reach
 
 Tested with Anki 26.09's own card rendering and Mermaid 11.17.2, in Chromium: through Anki desktop's reviewer code, and one page per side the way AnkiDroid and AnkiMobile load cards, in light and night mode. Not tested on a real phone.
 
-## Credits
+## Licence
 
-[Mermaid](https://mermaid.js.org) is by Knut Sveidqvist and contributors, under the [MIT License](https://github.com/mermaid-js/mermaid/blob/develop/LICENSE). The example deck includes an unmodified copy of it.
+The note type, example deck and guides are free to use, change and share under the [MIT License](LICENSE).
+
+[Mermaid](https://mermaid.js.org) is by Knut Sveidqvist and contributors, under its own [MIT License](https://github.com/mermaid-js/mermaid/blob/develop/LICENSE). The example deck includes an unmodified copy of it.
